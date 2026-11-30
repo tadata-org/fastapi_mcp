@@ -69,7 +69,17 @@ def clean_schema_for_display(schema: Dict[str, Any]) -> Dict[str, Any]:
     """
     # Make a copy to avoid modifying the input schema
     schema = schema.copy()
-
+    # Simplify Optional[X]: if anyOf/oneOf has one real option plus null,
+    # keep that option's schema instead of discarding it
+    for key in ("anyOf", "oneOf"):
+        variants = schema.get(key)
+        if isinstance(variants, list):
+            non_null = [v for v in variants if not (isinstance(v, dict) and v.get("type") == "null")]
+            if len(non_null) == 1 and isinstance(non_null[0], dict):
+                merged = dict(non_null[0])
+                merged.update({k: v for k, v in schema.items() if k != key})
+                schema = merged
+                break
     # Remove common internal fields that are not helpful for LLMs
     fields_to_remove = [
         "allOf",

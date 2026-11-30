@@ -422,3 +422,20 @@ def test_body_params_edge_cases(complex_fastapi_app: FastAPI):
     if "items" in properties:
         item_props = properties["items"]["items"]["properties"]
         assert "total" in item_props
+
+
+def test_clean_schema_keeps_type_for_optional_array():
+    schema = {
+        "anyOf": [
+            {"type": "array", "items": {"type": "integer"}},
+            {"type": "null"},
+        ],
+        "title": "Ids",
+    }
+
+    cleaned = clean_schema_for_display(schema)
+
+    assert cleaned["type"] == "array"
+    assert cleaned["items"] == {"type": "integer"}
+    assert cleaned["title"] == "Ids"
+    assert "anyOf" not in cleaned
