@@ -1,5 +1,44 @@
 from typing import Any, Dict
 
+# Keywords that OpenAPI allows (or that FastAPI/Pydantic emits) but that are not
+# valid JSON Schema 2020-12 keywords, or that strict MCP clients reject.
+# `nullable` is handled separately since it changes the schema's meaning.
+_OPENAPI_ONLY_KEYWORDS = frozenset(
+    {
+        "nullable",
+        "example",
+        "examples",
+        "readOnly",
+        "writeOnly",
+        "discriminator",
+        "xml",
+        "externalDocs",
+    }
+)
+
+# Annotation keywords that can be kept on a schema when it is rewritten.
+_ANNOTATION_KEYWORDS = frozenset({"title", "description", "default", "deprecated", "$comment"})
+
+# Keywords whose value is a single sub-schema.
+_SCHEMA_KEYWORDS = (
+    "items",
+    "additionalProperties",
+    "not",
+    "contains",
+    "propertyNames",
+    "if",
+    "then",
+    "else",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+
+# Keywords whose value is a list of sub-schemas.
+_SCHEMA_LIST_KEYWORDS = ("allOf", "anyOf", "oneOf", "prefixItems")
+
+# Keywords whose value is a mapping of names to sub-schemas.
+_SCHEMA_MAP_KEYWORDS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+
 
 def get_single_param_type_from_schema(param_schema: Dict[str, Any]) -> str:
     """
@@ -162,3 +201,155 @@ def generate_example_from_schema(schema: Dict[str, Any]) -> Any:
 
     # Default case
     return None
+
+
+def normalize_schema_for_mcp(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """
+    Normalize an OpenAPI-derived schema into a valid JSON Schema 2020-12 schema.
+
+    MCP tool input schemas are sent to clients that validate them as JSON Schema
+    2020-12. OpenAPI allows constructs that JSON Schema does not (e.g. ``nullable``)
+    and FastAPI/Pydantic emit annotation keywords that strict clients reject (e.g.
+    ``example``, ``examples``, ``readOnly``, ``writeOnly``). This function:
+
+    - removes OpenAPI-only keywords, recursively;
+    - rewrites ``nullable: true`` as a JSON Schema nullability construct
+      (a ``type`` union or an added ``{"type": "null"}`` union member);
+    - infers a missing ``type`` from ``properties``/``items``/``enum``;
+    - deduplicates ``required`` entries;
+    - adds the 2020-12 ``$schema`` identifier to the top-level schema.
+
+    Args:
+        schema: The schema to normalize
+
+    Returns:
+        A normalized copy of the schema
+    """
+    if not isinstance(schema, dict):
+        return schema
+
+    normalized = _normalize_schema_node(schema)
+    normalized.setdefault("$schema", "https://json-schema.org/draft/2020-12/schema")
+    return normalized
+
+
+def _normalize_schema_node(schema: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively normalize a single schema node. Returns a new dictionary."""
+    schema = schema.copy()
+
+    # Recurse into every place that can hold a sub-schema.
+    for key in _SCHEMA_MAP_KEYWORDS:
+        value = schema.get(key)
+        if isinstance(value, dict):
+            schema[key] = {
+                name: _normalize_schema_node(sub_schema) if isinstance(sub_schema, dict) else sub_schema
+                for name, sub_schema in value.items()
+            }
+
+    for key in _SCHEMA_LIST_KEYWORDS:
+        value = schema.get(key)
+        if isinstance(value, list):
+            schema[key] = [
+                _normalize_schema_node(sub_schema) if isinstance(sub_schema, dict) else sub_schema
+                for sub_schema in value
+            ]
+
+    for key in _SCHEMA_KEYWORDS:
+        value = schema.get(key)
+        if isinstance(value, dict):
+            schema[key] = _normalize_schema_node(value)
+
+    nullable = schema.pop("nullable", False) is True
+
+    for key in _OPENAPI_ONLY_KEYWORDS:
+        schema.pop(key, None)
+
+    _infer_schema_type(schema)
+
+    if nullable:
+        _add_null_type(schema)
+
+    _dedupe_required(schema)
+
+    return schema
+
+
+def _infer_schema_type(schema: Dict[str, Any]) -> None:
+    """Add a ``type`` when it can be inferred from the schema's structure."""
+    if "type" in schema:
+        return
+
+    # Combinators and references already describe the type.
+    if any(key in schema for key in ("anyOf", "oneOf", "allOf", "not", "$ref")):
+        return
+
+    if "properties" in schema or "additionalProperties" in schema or "patternProperties" in schema:
+        schema["type"] = "object"
+        return
+
+    if "items" in schema or "prefixItems" in schema:
+        schema["type"] = "array"
+        return
+
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, list) and enum_values:
+        enum_types = {_json_type_of(value) for value in enum_values}
+        if len(enum_types) == 1:
+            enum_type = enum_types.pop()
+            if enum_type:
+                schema["type"] = enum_type
+
+
+def _json_type_of(value: Any) -> str | None:
+    """Map a Python value to its JSON Schema type name."""
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return None
+
+
+def _add_null_type(schema: Dict[str, Any]) -> None:
+    """Express nullability on a schema in place."""
+    schema_type = schema.get("type")
+
+    if isinstance(schema_type, str):
+        if schema_type != "null":
+            schema["type"] = [schema_type, "null"]
+        return
+
+    if isinstance(schema_type, list):
+        if "null" not in schema_type:
+            schema["type"] = [*schema_type, "null"]
+        return
+
+    for key in ("anyOf", "oneOf"):
+        variants = schema.get(key)
+        if isinstance(variants, list):
+            if not any(isinstance(variant, dict) and variant.get("type") == "null" for variant in variants):
+                variants.append({"type": "null"})
+            return
+
+    # No type or combinator to extend: wrap the schema, keeping annotations outside.
+    annotations = {key: schema.pop(key) for key in list(schema) if key in _ANNOTATION_KEYWORDS}
+    original = dict(schema)
+    schema.clear()
+    schema["anyOf"] = [original, {"type": "null"}]
+    schema.update(annotations)
+
+
+def _dedupe_required(schema: Dict[str, Any]) -> None:
+    """Deduplicate a ``required`` list in place."""
+    required = schema.get("required")
+    if isinstance(required, list):
+        schema["required"] = list(dict.fromkeys(item for item in required if isinstance(item, str)))

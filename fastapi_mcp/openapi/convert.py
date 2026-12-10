@@ -9,6 +9,7 @@ from .utils import (
     generate_example_from_schema,
     resolve_schema_references,
     get_single_param_type_from_schema,
+    normalize_schema_for_mcp,
 )
 
 logger = logging.getLogger(__name__)
@@ -258,6 +259,10 @@ def convert_openapi_to_mcp_tools(
 
             if required_props:
                 input_schema["required"] = required_props
+
+            # MCP clients validate tool input schemas as JSON Schema 2020-12, while the
+            # OpenAPI schema we derive them from may contain OpenAPI-only constructs.
+            input_schema = normalize_schema_for_mcp(input_schema)
 
             # Create the MCP tool definition
             tool = types.Tool(name=operation_id, description=tool_description, inputSchema=input_schema)
