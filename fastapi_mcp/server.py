@@ -585,7 +585,7 @@ class FastApiMCP:
         elif method.lower() == "put":
             return await client.put(path, params=query, headers=headers, json=body)
         elif method.lower() == "delete":
-            return await client.delete(path, params=query, headers=headers)
+            return await client.request("DELETE", path, params=query, headers=headers, json=body)
         elif method.lower() == "patch":
             return await client.patch(path, params=query, headers=headers, json=body)
         else:
