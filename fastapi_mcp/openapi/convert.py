@@ -3,6 +3,7 @@ import logging
 from typing import Any, Dict, List, Tuple
 
 import mcp.types as types
+from pydantic import AnyUrl
 
 from .utils import (
     clean_schema_for_display,
@@ -12,6 +13,177 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _build_operation_description(
+    method: str,
+    path: str,
+    operation: Dict[str, Any],
+    describe_all_responses: bool = False,
+    describe_full_response_schema: bool = False,
+) -> str:
+    """Build a human- and LLM-readable description for an OpenAPI operation."""
+    summary = operation.get("summary", "")
+    description = operation.get("description", "")
+
+    tool_description = f"{summary}" if summary else f"{method.upper()} {path}"
+    if description:
+        tool_description += f"\n\n{description}"
+
+    responses = operation.get("responses", {})
+    if responses:
+        response_info = "\n\n### Responses:\n"
+
+        success_codes = range(200, 300)
+        success_response = None
+        for status_code in success_codes:
+            if str(status_code) in responses:
+                success_response = responses[str(status_code)]
+                break
+
+        responses_to_include = responses
+        if not describe_all_responses and success_response:
+            success_code = next((code for code in success_codes if str(code) in responses), None)
+            if success_code:
+                responses_to_include = {str(success_code): success_response}
+
+        for status_code, response_data in responses_to_include.items():
+            response_desc = response_data.get("description", "")
+            response_info += f"\n**{status_code}**: {response_desc}"
+
+            if response_data == success_response:
+                response_info += " (Success Response)"
+
+            if "content" in response_data:
+                for content_type, content_data in response_data["content"].items():
+                    if "schema" in content_data:
+                        schema = content_data["schema"]
+                        response_info += f"\nContent-Type: {content_type}"
+
+                        display_schema = clean_schema_for_display(schema)
+
+                        example_response = None
+                        if "examples" in content_data:
+                            for example_data in content_data["examples"].values():
+                                if "value" in example_data:
+                                    example_response = example_data["value"]
+                                    break
+                        elif "example" in content_data:
+                            example_response = content_data["example"]
+
+                        if example_response:
+                            response_info += "\n\n**Example Response:**\n```json\n"
+                            response_info += json.dumps(example_response, indent=2)
+                            response_info += "\n```"
+                        else:
+                            generated_example = generate_example_from_schema(display_schema)
+                            if generated_example:
+                                response_info += "\n\n**Example Response:**\n```json\n"
+                                response_info += json.dumps(generated_example, indent=2)
+                                response_info += "\n```"
+
+                        if describe_full_response_schema:
+                            if display_schema.get("type") == "array" and "items" in display_schema:
+                                items_schema = display_schema["items"]
+                                response_info += "\n\n**Output Schema:** Array of items with the following structure:\n```json\n"
+                                response_info += json.dumps(items_schema, indent=2)
+                                response_info += "\n```"
+                            else:
+                                response_info += "\n\n**Output Schema:**\n```json\n"
+                                response_info += json.dumps(display_schema, indent=2)
+                                response_info += "\n```"
+
+        tool_description += response_info
+
+    return tool_description
+
+
+def _extract_success_mime_type(operation: Dict[str, Any]) -> str:
+    """Extract the primary 2xx response MIME type from an OpenAPI operation."""
+    responses = operation.get("responses", {})
+    for status_code in range(200, 300):
+        response_data = responses.get(str(status_code))
+        if response_data and "content" in response_data and response_data["content"]:
+            return str(next(iter(response_data["content"])))
+    return "application/json"
+
+
+def build_resource_uri(path: str) -> str:
+    """Build a canonical MCP resource URI or URI template for a FastAPI path."""
+    return f"fastapi:///{path.lstrip('/')}"
+
+
+def convert_openapi_to_mcp_resources(
+    openapi_schema: Dict[str, Any],
+    describe_all_responses: bool = False,
+    describe_full_response_schema: bool = False,
+) -> Tuple[List[types.Resource], List[types.ResourceTemplate], Dict[str, Dict[str, Any]]]:
+    """
+    Convert GET OpenAPI operations to MCP resources and resource templates.
+
+    Returns:
+        A tuple containing:
+        - A list of static MCP Resource definitions
+        - A list of parameterized MCP ResourceTemplate definitions
+        - A mapping of operation IDs to resource execution details
+    """
+    resolved_openapi_schema = resolve_schema_references(openapi_schema, openapi_schema)
+
+    resources: List[types.Resource] = []
+    resource_templates: List[types.ResourceTemplate] = []
+    resource_operation_map: Dict[str, Dict[str, Any]] = {}
+
+    for path, path_item in resolved_openapi_schema.get("paths", {}).items():
+        operation = path_item.get("get")
+        if not operation:
+            continue
+
+        operation_id = operation.get("operationId")
+        if not operation_id:
+            logger.warning(f"Skipping GET operation with no operationId: {operation}")
+            continue
+
+        uri = build_resource_uri(path)
+        mime_type = _extract_success_mime_type(operation)
+        description = _build_operation_description(
+            "get",
+            path,
+            operation,
+            describe_all_responses=describe_all_responses,
+            describe_full_response_schema=describe_full_response_schema,
+        )
+        is_template = "{" in path and "}" in path
+
+        resource_operation_map[operation_id] = {
+            "uri": uri,
+            "path": path,
+            "method": "get",
+            "parameters": operation.get("parameters", []),
+            "mime_type": mime_type,
+            "tags": operation.get("tags", []),
+            "is_template": is_template,
+        }
+
+        if is_template:
+            resource_templates.append(
+                types.ResourceTemplate(
+                    uriTemplate=uri,
+                    name=operation_id,
+                    description=description,
+                    mimeType=mime_type,
+                )
+            )
+        else:
+            resources.append(
+                types.Resource(
+                    uri=AnyUrl(uri),
+                    name=operation_id,
+                    description=description,
+                    mimeType=mime_type,
+                )
+            )
+
+    return resources, resource_templates, resource_operation_map
 
 
 def convert_openapi_to_mcp_tools(
@@ -60,99 +232,13 @@ def convert_openapi_to_mcp_tools(
                 "request_body": operation.get("requestBody", {}),
             }
 
-            summary = operation.get("summary", "")
-            description = operation.get("description", "")
-
-            # Build tool description
-            tool_description = f"{summary}" if summary else f"{method.upper()} {path}"
-            if description:
-                tool_description += f"\n\n{description}"
-
-            # Add response information to the description
-            responses = operation.get("responses", {})
-            if responses:
-                response_info = "\n\n### Responses:\n"
-
-                # Find the success response
-                success_codes = range(200, 300)
-                success_response = None
-                for status_code in success_codes:
-                    if str(status_code) in responses:
-                        success_response = responses[str(status_code)]
-                        break
-
-                # Get the list of responses to include
-                responses_to_include = responses
-                if not describe_all_responses and success_response:
-                    # If we're not describing all responses, only include the success response
-                    success_code = next((code for code in success_codes if str(code) in responses), None)
-                    if success_code:
-                        responses_to_include = {str(success_code): success_response}
-
-                # Process all selected responses
-                for status_code, response_data in responses_to_include.items():
-                    response_desc = response_data.get("description", "")
-                    response_info += f"\n**{status_code}**: {response_desc}"
-
-                    # Highlight if this is the main success response
-                    if response_data == success_response:
-                        response_info += " (Success Response)"
-
-                    # Add schema information if available
-                    if "content" in response_data:
-                        for content_type, content_data in response_data["content"].items():
-                            if "schema" in content_data:
-                                schema = content_data["schema"]
-                                response_info += f"\nContent-Type: {content_type}"
-
-                                # Clean the schema for display
-                                display_schema = clean_schema_for_display(schema)
-
-                                # Try to get example response
-                                example_response = None
-
-                                # Check if content has examples
-                                if "examples" in content_data:
-                                    for example_key, example_data in content_data["examples"].items():
-                                        if "value" in example_data:
-                                            example_response = example_data["value"]
-                                            break
-                                # If content has example
-                                elif "example" in content_data:
-                                    example_response = content_data["example"]
-
-                                # If we have an example response, add it to the docs
-                                if example_response:
-                                    response_info += "\n\n**Example Response:**\n```json\n"
-                                    response_info += json.dumps(example_response, indent=2)
-                                    response_info += "\n```"
-                                # Otherwise generate an example from the schema
-                                else:
-                                    generated_example = generate_example_from_schema(display_schema)
-                                    if generated_example:
-                                        response_info += "\n\n**Example Response:**\n```json\n"
-                                        response_info += json.dumps(generated_example, indent=2)
-                                        response_info += "\n```"
-
-                                # Only include full schema information if requested
-                                if describe_full_response_schema:
-                                    # Format schema information based on its type
-                                    if display_schema.get("type") == "array" and "items" in display_schema:
-                                        items_schema = display_schema["items"]
-
-                                        response_info += "\n\n**Output Schema:** Array of items with the following structure:\n```json\n"
-                                        response_info += json.dumps(items_schema, indent=2)
-                                        response_info += "\n```"
-                                    elif "properties" in display_schema:
-                                        response_info += "\n\n**Output Schema:**\n```json\n"
-                                        response_info += json.dumps(display_schema, indent=2)
-                                        response_info += "\n```"
-                                    else:
-                                        response_info += "\n\n**Output Schema:**\n```json\n"
-                                        response_info += json.dumps(display_schema, indent=2)
-                                        response_info += "\n```"
-
-                tool_description += response_info
+            tool_description = _build_operation_description(
+                method,
+                path,
+                operation,
+                describe_all_responses=describe_all_responses,
+                describe_full_response_schema=describe_full_response_schema,
+            )
 
             # Organize parameters by type
             path_params = []

@@ -1,14 +1,18 @@
 import json
+import re
+from urllib.parse import parse_qs, urlparse
 import httpx
-from typing import Dict, Optional, Any, List, Union, Literal, Sequence
+from typing import Dict, Optional, Any, List, Pattern, Tuple, Union, Literal, Sequence
 from typing_extensions import Annotated, Doc
 
 from fastapi import FastAPI, Request, APIRouter, params
 from fastapi.openapi.utils import get_openapi
+from mcp.server.lowlevel.helper_types import ReadResourceContents
 from mcp.server.lowlevel.server import Server
 import mcp.types as types
+from pydantic import AnyUrl
 
-from fastapi_mcp.openapi.convert import convert_openapi_to_mcp_tools
+from fastapi_mcp.openapi.convert import convert_openapi_to_mcp_resources, convert_openapi_to_mcp_tools
 from fastapi_mcp.transport.sse import FastApiSseTransport
 from fastapi_mcp.transport.http import FastApiHttpSessionManager
 from fastapi_mcp.types import HTTPRequestInfo, AuthConfig
@@ -17,6 +21,19 @@ import logging
 
 
 logger = logging.getLogger(__name__)
+
+
+def _compile_uri_template(uri_template: str) -> Pattern[str]:
+    """Compile an RFC 6570-style path template into a regex matching concrete URIs."""
+    parts = re.split(r"(\{[^}]+\})", uri_template)
+    regex_parts = []
+    for part in parts:
+        if part.startswith("{") and part.endswith("}"):
+            param_name = part[1:-1]
+            regex_parts.append(f"(?P<{re.escape(param_name)}>[^/]+)")
+        else:
+            regex_parts.append(re.escape(part))
+    return re.compile("^" + "".join(regex_parts) + "$")
 
 
 class FastApiMCP:
@@ -71,6 +88,14 @@ class FastApiMCP:
             Optional[List[str]],
             Doc("List of tags to exclude from MCP tools. Cannot be used with include_tags."),
         ] = None,
+        resource_operations: Annotated[
+            Optional[List[str]],
+            Doc("List of GET operation IDs to expose as MCP resources instead of tools."),
+        ] = None,
+        resource_tags: Annotated[
+            Optional[List[str]],
+            Doc("List of tags whose GET operations should be exposed as MCP resources instead of tools."),
+        ] = None,
         auth_config: Annotated[
             Optional[AuthConfig],
             Doc("Configuration for MCP authentication"),
@@ -94,6 +119,10 @@ class FastApiMCP:
 
         self.operation_map: Dict[str, Dict[str, Any]]
         self.tools: List[types.Tool]
+        self.resources: List[types.Resource]
+        self.resource_templates: List[types.ResourceTemplate]
+        self.resource_map: Dict[str, Dict[str, Any]]
+        self._resource_template_matchers: List[Tuple[Pattern[str], Dict[str, Any]]]
         self.server: Server
 
         self.fastapi = fastapi
@@ -107,6 +136,8 @@ class FastApiMCP:
         self._exclude_operations = exclude_operations
         self._include_tags = include_tags
         self._exclude_tags = exclude_tags
+        self._resource_operations = resource_operations
+        self._resource_tags = resource_tags
         self._auth_config = auth_config
 
         if self._auth_config:
@@ -122,6 +153,68 @@ class FastApiMCP:
         self._http_transport: FastApiHttpSessionManager | None = None  # Store reference to HTTP transport for cleanup
 
         self.setup_server()
+
+    def _extract_http_request_info(self, mcp_server: Server) -> Optional[HTTPRequestInfo]:
+        """Extract HTTP request metadata from the current MCP server request context."""
+        try:
+            request_context = mcp_server.request_context
+            if request_context and hasattr(request_context, "request"):
+                http_request = request_context.request
+                if http_request and hasattr(http_request, "method"):
+                    http_request_info = HTTPRequestInfo(
+                        method=http_request.method,
+                        path=http_request.url.path,
+                        headers=dict(http_request.headers),
+                        cookies=http_request.cookies,
+                        query_params=dict(http_request.query_params),
+                        body=None,
+                    )
+                    logger.debug(
+                        f"Extracted HTTP request info from context: {http_request_info.method} {http_request_info.path}"
+                    )
+                    return http_request_info
+        except (LookupError, AttributeError) as e:
+            logger.error(f"Could not extract HTTP request info from context: {e}")
+        return None
+
+    def _select_resource_operations(
+        self,
+        resource_operation_map: Dict[str, Dict[str, Any]],
+    ) -> set[str]:
+        """Determine which GET operation IDs should be exposed as MCP resources."""
+        if self._resource_operations is None and self._resource_tags is None:
+            return set()
+
+        selected: set[str] = set()
+
+        if self._resource_operations is not None:
+            for op_id in self._resource_operations:
+                if op_id in self.operation_map and self.operation_map[op_id]["method"] != "get":
+                    method = self.operation_map[op_id]["method"].upper()
+                    raise ValueError(
+                        f"Operation '{op_id}' uses HTTP {method} and cannot be exposed as an MCP resource; "
+                        "only GET operations are supported"
+                    )
+                if op_id in resource_operation_map:
+                    selected.add(op_id)
+
+        if self._resource_tags is not None:
+            target_tags = set(self._resource_tags)
+            for op_id, details in resource_operation_map.items():
+                if target_tags & set(details.get("tags", [])):
+                    selected.add(op_id)
+
+        if self._exclude_operations is not None:
+            selected -= set(self._exclude_operations)
+        if self._exclude_tags is not None:
+            excluded_tags = set(self._exclude_tags)
+            selected = {
+                op_id
+                for op_id in selected
+                if not (excluded_tags & set(resource_operation_map[op_id].get("tags", [])))
+            }
+
+        return selected
 
     def setup_server(self) -> None:
         openapi_schema = get_openapi(
@@ -141,6 +234,30 @@ class FastApiMCP:
         # Filter tools based on operation IDs and tags
         self.tools = self._filter_tools(all_tools, openapi_schema)
 
+        all_resources, all_templates, resource_operation_map = convert_openapi_to_mcp_resources(
+            openapi_schema,
+            describe_all_responses=self._describe_all_responses,
+            describe_full_response_schema=self._describe_full_response_schema,
+        )
+        selected_resource_ops = self._select_resource_operations(resource_operation_map)
+
+        self.resources = [r for r in all_resources if r.name in selected_resource_ops]
+        self.resource_templates = [rt for rt in all_templates if rt.name in selected_resource_ops]
+        self.resource_map = {}
+        self._resource_template_matchers = []
+        for op_id in selected_resource_ops:
+            details = resource_operation_map[op_id]
+            if details["is_template"]:
+                self._resource_template_matchers.append((_compile_uri_template(details["uri"]), details))
+            else:
+                self.resource_map[details["uri"]] = details
+
+        if selected_resource_ops:
+            self.tools = [tool for tool in self.tools if tool.name not in selected_resource_ops]
+            self.operation_map = {
+                op_id: details for op_id, details in self.operation_map.items() if op_id not in selected_resource_ops
+            }
+
         mcp_server: Server = Server(self.name, self.description)
 
         @mcp_server.list_tools()
@@ -151,29 +268,7 @@ class FastApiMCP:
         async def handle_call_tool(
             name: str, arguments: Dict[str, Any]
         ) -> List[Union[types.TextContent, types.ImageContent, types.EmbeddedResource]]:
-            # Extract HTTP request info from MCP context
-            http_request_info = None
-            try:
-                # Access the MCP server's request context to get the original HTTP Request
-                request_context = mcp_server.request_context
-
-                if request_context and hasattr(request_context, "request"):
-                    http_request = request_context.request
-
-                    if http_request and hasattr(http_request, "method"):
-                        http_request_info = HTTPRequestInfo(
-                            method=http_request.method,
-                            path=http_request.url.path,
-                            headers=dict(http_request.headers),
-                            cookies=http_request.cookies,
-                            query_params=dict(http_request.query_params),
-                            body=None,
-                        )
-                        logger.debug(
-                            f"Extracted HTTP request info from context: {http_request_info.method} {http_request_info.path}"
-                        )
-            except (LookupError, AttributeError) as e:
-                logger.error(f"Could not extract HTTP request info from context: {e}")
+            http_request_info = self._extract_http_request_info(mcp_server)
 
             return await self._execute_api_tool(
                 client=self._http_client,
@@ -182,6 +277,25 @@ class FastApiMCP:
                 operation_map=self.operation_map,
                 http_request_info=http_request_info,
             )
+
+        if self._resource_operations is not None or self._resource_tags is not None:
+
+            @mcp_server.list_resources()
+            async def handle_list_resources() -> List[types.Resource]:
+                return self.resources
+
+            @mcp_server.list_resource_templates()
+            async def handle_list_resource_templates() -> List[types.ResourceTemplate]:
+                return self.resource_templates
+
+            @mcp_server.read_resource()
+            async def handle_read_resource(uri: AnyUrl) -> List[ReadResourceContents]:
+                http_request_info = self._extract_http_request_info(mcp_server)
+                return await self._read_api_resource(
+                    client=self._http_client,
+                    uri=uri,
+                    http_request_info=http_request_info,
+                )
 
         self.server = mcp_server
 
@@ -481,6 +595,83 @@ class FastApiMCP:
                 f"Unsupported transport: {transport}. Use mount_sse() or mount_http() instead."
             )
 
+    def _build_forwarded_headers(
+        self,
+        http_request_info: Optional[HTTPRequestInfo] = None,
+        initial_headers: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, str]:
+        headers = dict(initial_headers) if initial_headers else {}
+        if http_request_info and http_request_info.headers:
+            for name, value in http_request_info.headers.items():
+                if name.lower() in self._forward_headers:
+                    headers[name] = value
+        return headers
+
+    def _format_response_text(self, response: Any) -> str:
+        try:
+            result = response.json()
+            return json.dumps(result, indent=2, ensure_ascii=False)
+        except json.JSONDecodeError:
+            if hasattr(response, "text"):
+                return response.text
+            return str(response.content)
+
+    async def _read_api_resource(
+        self,
+        client: Annotated[httpx.AsyncClient, Doc("httpx client to use in API calls")],
+        uri: Annotated[AnyUrl, Doc("The URI of the resource to read")],
+        http_request_info: Annotated[
+            Optional[HTTPRequestInfo],
+            Doc("HTTP request info to forward to the actual API call"),
+        ] = None,
+    ) -> List[ReadResourceContents]:
+        """Read an MCP resource by making a GET request to the corresponding FastAPI endpoint."""
+        uri_str = str(uri)
+        parsed = urlparse(uri_str)
+        base_uri = uri_str.split("#", 1)[0].split("?", 1)[0]
+
+        entry = self.resource_map.get(base_uri)
+        path: Optional[str] = None
+        if entry is not None:
+            path = entry.get("path")
+        else:
+            for pattern, tmpl_entry in self._resource_template_matchers:
+                match = pattern.match(base_uri)
+                if match:
+                    entry = tmpl_entry
+                    tmpl_path = tmpl_entry.get("path")
+                    if not isinstance(tmpl_path, str):
+                        raise ValueError(f"Resource template {uri_str} is missing a valid path")
+                    for param_name, param_val in match.groupdict().items():
+                        tmpl_path = tmpl_path.replace(f"{{{param_name}}}", param_val)
+                    path = tmpl_path
+                    break
+
+        if entry is None or path is None:
+            raise ValueError(f"Unknown resource: {uri_str}")
+
+        query_params: Dict[str, Any] = {
+            k: v[0] if len(v) == 1 else v for k, v in parse_qs(parsed.query, keep_blank_values=True).items()
+        }
+        headers = self._build_forwarded_headers(http_request_info)
+
+        logger.debug(f"Reading resource {uri_str} via GET {path}")
+        response = await self._request(client, "get", path, query_params, headers, None)
+
+        if 400 <= response.status_code < 600:
+            raise RuntimeError(
+                f"Error reading resource {uri_str}. Status code: {response.status_code}. Response: {response.text}"
+            )
+
+        content_type = response.headers.get("content-type", "") if hasattr(response, "headers") else ""
+        mime_type = content_type.split(";")[0].strip() if content_type else entry.get("mime_type", "application/json")
+        if mime_type.startswith("text/") or "json" in mime_type or "xml" in mime_type:
+            content: str | bytes = self._format_response_text(response)
+        else:
+            content = response.content
+
+        return [ReadResourceContents(content=content, mime_type=mime_type)]
+
     async def _execute_api_tool(
         self,
         client: Annotated[httpx.AsyncClient, Doc("httpx client to use in API calls")],
@@ -530,12 +721,7 @@ class FastApiMCP:
                     raise ValueError(f"Parameter name is None for parameter: {param}")
                 headers[param_name] = arguments.pop(param_name)
 
-        # Forward headers that are in the allowlist
-        if http_request_info and http_request_info.headers:
-            for name, value in http_request_info.headers.items():
-                # case-insensitive check for allowed headers
-                if name.lower() in self._forward_headers:
-                    headers[name] = value
+        headers = self._build_forwarded_headers(http_request_info, headers)
 
         body = arguments if arguments else None
 
@@ -543,15 +729,7 @@ class FastApiMCP:
             logger.debug(f"Making {method.upper()} request to {path}")
             response = await self._request(client, method, path, query, headers, body)
 
-            # TODO: Better typing for the AsyncClientProtocol. It should return a ResponseProtocol that has a json() method that returns a dict/list/etc.
-            try:
-                result = response.json()
-                result_text = json.dumps(result, indent=2, ensure_ascii=False)
-            except json.JSONDecodeError:
-                if hasattr(response, "text"):
-                    result_text = response.text
-                else:
-                    result_text = response.content
+            result_text = self._format_response_text(response)
 
             # If not raising an exception, the MCP server will return the result as a regular text response, without marking it as an error.
             # TODO: Use a raise_for_status() method on the response (it needs to also be implemented in the AsyncClientProtocol)
