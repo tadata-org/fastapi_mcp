@@ -48,6 +48,43 @@ async def test_execute_api_tool_success(simple_fastapi_app: FastAPI):
 
 
 @pytest.mark.asyncio
+async def test_execute_api_tool_path_param_url_encoded(simple_fastapi_app: FastAPI):
+    """Test that path parameter values are URL-encoded to prevent path traversal."""
+    mcp = FastApiMCP(simple_fastapi_app)
+
+    mock_response = MagicMock()
+    mock_response.json.return_value = {"id": 1, "name": "Test Item"}
+    mock_response.status_code = 200
+    mock_response.text = '{"id": 1, "name": "Test Item"}'
+
+    mock_client = AsyncMock()
+    mock_client.get.return_value = mock_response
+
+    # Path parameter value containing characters that would alter URL structure
+    tool_name = "get_item"
+    arguments = {"item_id": "../admin"}
+
+    with patch.object(mcp, '_http_client', mock_client):
+        result = await mcp._execute_api_tool(
+            client=mock_client,
+            tool_name=tool_name,
+            arguments=arguments,
+            operation_map=mcp.operation_map
+        )
+
+    # Verify the result
+    assert len(result) == 1
+    assert isinstance(result[0], TextContent)
+
+    # Verify the path parameter value was URL-encoded (%2F for / prevents path traversal)
+    mock_client.get.assert_called_once_with(
+        "/items/..%2Fadmin",
+        params={},
+        headers={}
+    )
+
+
+@pytest.mark.asyncio
 async def test_execute_api_tool_with_query_params(simple_fastapi_app: FastAPI):
     """Test execution of an API tool with query parameters."""
     mcp = FastApiMCP(simple_fastapi_app)
