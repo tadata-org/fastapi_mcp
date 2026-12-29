@@ -40,7 +40,11 @@ def convert_openapi_to_mcp_tools(
 
     # Process each path in the OpenAPI schema
     for path, path_item in resolved_openapi_schema.get("paths", {}).items():
+        shared_parameters = path_item.get("parameters", [])
         for method, operation in path_item.items():
+            if method == "parameters":
+                continue
+
             # Skip non-HTTP methods
             if method not in ["get", "post", "put", "delete", "patch"]:
                 logger.warning(f"Skipping non-HTTP method: {method}")
@@ -52,11 +56,18 @@ def convert_openapi_to_mcp_tools(
                 logger.warning(f"Skipping operation with no operationId: {operation}")
                 continue
 
+            # OpenAPI operations override shared parameters by name and location.
+            parameters_by_key = {
+                (param.get("name"), param.get("in")): param
+                for param in [*shared_parameters, *operation.get("parameters", [])]
+            }
+            parameters = list(parameters_by_key.values())
+
             # Save operation details for later HTTP calls
             operation_map[operation_id] = {
                 "path": path,
                 "method": method,
-                "parameters": operation.get("parameters", []),
+                "parameters": parameters,
                 "request_body": operation.get("requestBody", {}),
             }
 
@@ -160,7 +171,7 @@ def convert_openapi_to_mcp_tools(
             header_params = []
             body_params = []
 
-            for param in operation.get("parameters", []):
+            for param in parameters:
                 param_name = param.get("name")
                 param_in = param.get("in")
                 required = param.get("required", False)
