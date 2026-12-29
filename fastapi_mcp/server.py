@@ -537,7 +537,14 @@ class FastApiMCP:
                 if name.lower() in self._forward_headers:
                     headers[name] = value
 
-        body = arguments if arguments else None
+        body = arguments or None
+        if body is None:
+            # A required object may have only defaulted fields. FastAPI still needs
+            # an explicit {} to validate that model and apply its defaults.
+            request_body = operation.get("request_body", {})
+            json_body = request_body.get("content", {}).get("application/json", {})
+            if request_body.get("required") and json_body.get("schema", {}).get("type") == "object":
+                body = {}
 
         try:
             logger.debug(f"Making {method.upper()} request to {path}")
