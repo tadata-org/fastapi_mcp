@@ -209,12 +209,15 @@ def setup_oauth_authorize_proxy(
 
         params = {
             "response_type": response_type,
-            "client_id": client_id,
-            "redirect_uri": redirect_uri,
             "scope": " ".join(scopes),
-            "audience": audience,
         }
 
+        if client_id is not None:
+            params["client_id"] = client_id
+        if redirect_uri is not None:
+            params["redirect_uri"] = redirect_uri
+        if audience is not None:
+            params["audience"] = audience
         if state:
             params["state"] = state
         if code_challenge:
